@@ -1,3 +1,5 @@
 streamlit
 requests
 qrcode[pil]
+streamlit-qrcode-scanner
+opencv-python-headless
