@@ -1,18 +1,21 @@
-import io
+import hmac
+from datetime import datetime
 
-import qrcode
+import cv2
+import numpy as np
+import pandas as pd
 import requests
 import streamlit as st
+from streamlit_qrcode_scanner import qrcode_scanner
 
-st.set_page_config(page_title="학교축제 방문자 사전등록", page_icon="🎫", layout="centered")
-
-PURPOSES = ["축제 관람", "학생·교직원 가족", "학교 관계자", "초청 및 업무", "공연", "기타"]
+st.set_page_config(page_title="학교축제 출석확인 관리자앱", page_icon="✅", layout="centered")
 
 try:
     API_URL = st.secrets["APPS_SCRIPT_URL"]
     API_KEY = st.secrets["APP_SHARED_KEY"]
+    ADMIN_PASSWORD = st.secrets["ADMIN_PASSWORD"]
 except Exception:
-    st.error("Secrets 설정이 없습니다. Streamlit 앱 Settings → Secrets에 APPS_SCRIPT_URL과 APP_SHARED_KEY를 넣어 주세요.")
+    st.error("Secrets 설정이 없습니다. APPS_SCRIPT_URL, APP_SHARED_KEY, ADMIN_PASSWORD를 넣어 주세요.")
     st.stop()
 
 
@@ -26,58 +29,118 @@ def call_api(action: str, **payload) -> dict:
         return {"ok": False, "message": "서버에 연결하지 못했습니다. 잠시 후 다시 시도해 주세요."}
 
 
-def make_qr(token: str) -> bytes:
-    """QR 토큰을 PNG 이미지(bytes)로 만든다."""
-    img = qrcode.make(token, box_size=10, border=4)
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    return buf.getvalue()
+# ---------- 세션 상태 ----------
+for k, v in {"authed": False, "last_scan": None, "result": None, "log": []}.items():
+    st.session_state.setdefault(k, v)
 
 
-if "result" not in st.session_state:
-    st.session_state.result = None
+def check_in(token: str) -> None:
+    """QR 토큰으로 입장 처리하고 결과를 세션에 저장한다. (버튼 없이 자동 실행)"""
+    token = (token or "").strip()
+    if not token:
+        return
+    res = call_api("checkin", token=token)
+    st.session_state.result = res
+    v = res.get("visitor") or {}
+    status = "입장" if res.get("ok") else ("중복" if res.get("already") else "실패")
+    st.session_state.log.insert(0, {
+        "시각": datetime.now().strftime("%H:%M:%S"), "결과": status,
+        "이름": v.get("name", "-"), "학교": v.get("school", "-"),
+    })
+    del st.session_state.log[20:]  # 최근 20건만 보관
 
-st.title("🎫 학교축제 방문자 사전등록")
-st.caption("축제 방문 전 정보를 등록해 주세요. 등록이 완료되면 입장용 QR코드가 발급됩니다.")
 
-if st.session_state.result is None:
-    # ---------- 등록 화면 ----------
-    with st.form("register_form"):
-        school = st.text_input("학교 *")
-        student_id = st.text_input("학번", placeholder="해당 없으면 비워 두세요")
-        name = st.text_input("이름 *")
-        phone = st.text_input("연락처 *", placeholder="010-1234-5678")
-        purpose = st.selectbox("방문 목적 *", PURPOSES)
-        agree = st.checkbox("개인정보(이름·연락처) 수집·이용에 동의합니다. 축제 입장 확인에만 사용하며 축제 후 파기합니다.")
-        submitted = st.form_submit_button("등록하기", type="primary")
+def on_manual_input() -> None:
+    """QR 리더기(키보드 입력 방식)로 읽거나 직접 입력 후 Enter 시 자동 처리."""
+    check_in(st.session_state.manual)
+    st.session_state.manual = ""
 
-    if submitted:
-        if not (school.strip() and name.strip() and phone.strip()):
-            st.error("학교, 이름, 연락처는 반드시 입력해 주세요.")
-        elif not agree:
-            st.error("개인정보 수집·이용에 동의해야 등록할 수 있습니다.")
-        else:
-            with st.spinner("등록 중입니다..."):
-                res = call_api("register", visitor={
-                    "school": school, "student_id": student_id,
-                    "name": name, "phone": phone, "purpose": purpose,
-                })
-            if res.get("ok"):
-                st.session_state.result = {"name": name.strip(), "token": res["token"], "message": res["message"]}
+
+def show_result() -> None:
+    res = st.session_state.result
+    if not res:
+        st.info("QR코드를 비추면 자동으로 입장 처리됩니다.")
+        return
+    v = res.get("visitor") or {}
+    detail = f"**{v.get('name', '')}** · {v.get('school', '')} · {v.get('purpose', '')}  \n입장일시: {v.get('checkin_time', '')}"
+    if res.get("ok"):
+        st.success(f"✅ {res['message']}  \n{detail}")
+    elif res.get("already"):
+        st.warning(f"⚠️ {res['message']}  \n{detail}")
+    else:
+        st.error(f"❌ {res.get('message', '처리에 실패했습니다.')}")
+
+
+# ---------- 로그인 ----------
+st.title("✅ 학교축제 출석확인 관리자앱")
+
+if not st.session_state.authed:
+    with st.form("login"):
+        pw = st.text_input("관리자 비밀번호", type="password")
+        if st.form_submit_button("로그인", type="primary"):
+            if hmac.compare_digest(pw, ADMIN_PASSWORD):
+                st.session_state.authed = True
                 st.rerun()
+            st.error("비밀번호가 올바르지 않습니다.")
+    st.stop()
+
+page = st.radio("메뉴", ["QR 출석 확인", "방문자 통계"], horizontal=True, label_visibility="collapsed")
+
+# ---------- QR 출석 확인 ----------
+if page == "QR 출석 확인":
+    method = st.radio("인식 방법", ["실시간 카메라", "QR 리더기·직접 입력", "사진 촬영"], horizontal=True)
+
+    if method == "실시간 카메라":
+        st.caption("카메라 권한을 허용한 뒤 방문자의 QR코드를 비춰 주세요.")
+        scanned = qrcode_scanner(key="scanner")
+        # 같은 QR이 연속으로 반복 인식되면 한 번만 처리
+        if scanned and scanned != st.session_state.last_scan:
+            st.session_state.last_scan = scanned
+            check_in(scanned)
+
+    elif method == "QR 리더기·직접 입력":
+        st.caption("입력칸을 클릭한 상태에서 QR 리더기로 찍으면 자동 처리됩니다.")
+        st.text_input("QR 토큰", key="manual", on_change=on_manual_input)
+
+    else:
+        photo = st.camera_input("QR코드를 화면 가운데에 두고 촬영하세요")
+        if photo is not None and photo.file_id != st.session_state.last_scan:
+            st.session_state.last_scan = photo.file_id
+            img = cv2.imdecode(np.frombuffer(photo.getvalue(), np.uint8), cv2.IMREAD_COLOR)
+            text, _, _ = cv2.QRCodeDetector().detectAndDecode(img)
+            if text:
+                check_in(text)
             else:
-                st.error(res.get("message", "등록에 실패했습니다."))
+                st.session_state.result = {"ok": False, "message": "QR코드를 인식하지 못했습니다. 다시 촬영해 주세요."}
+
+    show_result()
+
+    if st.session_state.log:
+        st.subheader("최근 처리 기록")
+        st.dataframe(pd.DataFrame(st.session_state.log), hide_index=True)
+
+# ---------- 방문자 통계 ----------
 else:
-    # ---------- QR 발급 화면 ----------
-    r = st.session_state.result
-    st.success(r["message"])
-    st.subheader(f"{r['name']} 님의 입장 QR코드")
+    if st.button("🔄 새로고침"):
+        st.rerun()
+    with st.spinner("통계를 불러오는 중..."):
+        s = call_api("stats")
+    if not s.get("ok"):
+        st.error(s.get("message", "통계를 불러오지 못했습니다."))
+    else:
+        c1, c2, c3 = st.columns(3)
+        c1.metric("사전 등록", f"{s['total']}명")
+        c2.metric("입장 완료", f"{s['checked_in']}명")
+        c3.metric("미입장", f"{s['not_checked_in']}명")
+        if s["total"]:
+            st.progress(s["checked_in"] / s["total"], text=f"입장률 {s['checked_in'] / s['total']:.0%}")
 
-    png = make_qr(r["token"])
-    st.image(png, width=280)
-    st.info("축제 당일 입구에서 이 QR코드를 보여 주세요. 화면을 캡처하거나 아래 버튼으로 저장해 두세요.")
-    st.download_button("📥 QR코드 저장", data=png, file_name="festival_qr.png", mime="image/png")
+        st.subheader("방문 목적별 등록 인원")
+        df = pd.DataFrame(s["by_purpose"]).set_index("방문목적")
+        st.bar_chart(df, horizontal=True)
+        st.dataframe(df)
 
-    if st.button("다른 사람 등록하기"):
-        st.session_state.result = None
+with st.sidebar:
+    if st.button("로그아웃"):
+        st.session_state.authed = False
         st.rerun()
